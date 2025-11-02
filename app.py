@@ -867,6 +867,29 @@ def pay_debt(debt_id):
 
 
 # ---------------------- Relatório (helpers) ----------------------
+from datetime import date
+
+def month_bounds(yyyy_mm: str | None):
+    """Devolve (start_date_iso, next_month_start_iso, label) para o filtro."""
+    today = date.today()
+    if not yyyy_mm:
+        y, m = today.year, today.month
+    else:
+        try:
+            y, m = map(int, yyyy_mm.split("-"))
+        except Exception:
+            y, m = today.year, today.month
+
+    start = date(y, m, 1)
+    # 1º dia do mês seguinte
+    y2 = y + (1 if m == 12 else 0)
+    m2 = 1 if m == 12 else m + 1
+    next_start = date(y2, m2, 1)
+
+    # Label simpático: “Outubro 2025”
+    label = start.strftime("%B %Y").capitalize()
+
+    return start.isoformat(), next_start.isoformat(), label
 
 
 
@@ -875,6 +898,10 @@ def _render_report_html(print_mode=False):
     user_id = session["user_id"]
     conn = get_conn()
     cur = conn.cursor()
+
+    # --- filtro mês/ano (ex.: ?mes=2025-10)
+    mes_arg = request.args.get("mes")  # formato YYYY-MM
+    month_start_iso, next_month_iso, periodo_label = month_bounds(mes_arg)
 
     # --- contas
     cur.execute("""
@@ -886,7 +913,7 @@ def _render_report_html(print_mode=False):
     contas_rows = cur.fetchall()
     contas = [dict(r) if not isinstance(r, dict) else r for r in contas_rows]
 
-    # --- saldos agregados
+    # --- saldos agregados (atuais)
     saldo_total = 0.0
     saldo_poupanca = 0.0
     saldo_despesas = 0.0
@@ -922,47 +949,46 @@ def _render_report_html(print_mode=False):
     """, (user_id,))
     dividas_abertas = float(cur.fetchone()["aberto"] or 0)
 
-    # --- período actual
-    hoje = date.today()
-    first_month_date = hoje.replace(day=1)
-    first_month_iso = first_month_date.isoformat()  # '2025-10-01'
-    periodo_label = f"{first_month_iso[8:10]}/{first_month_iso[5:7]}/{first_month_iso[0:4]} a {hoje.strftime('%d/%m/%Y')}"
-
-    # --- totais do mês (sem transfer)
+    # --- totais do MÊS selecionado (sem transfer)
     cur.execute("""
         SELECT
           COALESCE(SUM(CASE WHEN tipo='income'  THEN valor END),0) AS month_in,
           COALESCE(SUM(CASE WHEN tipo='expense' THEN valor END),0) AS month_out
         FROM transactions
-        WHERE user_id=? AND date(data) >= date(?)
+        WHERE user_id=?
+          AND date(data) >= date(?)
+          AND date(data) <  date(?)
           AND (categoria IS NULL OR LOWER(categoria) <> 'transfer')
-    """, (user_id, first_month_iso))
+    """, (user_id, month_start_iso, next_month_iso))
     m = cur.fetchone()
     month_in = float(m["month_in"] or 0)
     month_out = float(m["month_out"] or 0)
 
-    # --- despesas por categoria (no mês)
+    # --- despesas por categoria (no MÊS)
     cur.execute("""
         SELECT LOWER(COALESCE(categoria,'(sem)')) AS cat, SUM(valor) AS total
         FROM transactions
-        WHERE user_id=? AND date(data) >= date(?)
+        WHERE user_id=?
+          AND date(data) >= date(?)
+          AND date(data) <  date(?)
           AND tipo='expense'
           AND (categoria IS NULL OR LOWER(categoria) <> 'transfer')
         GROUP BY cat
         ORDER BY total DESC
-    """, (user_id, first_month_iso))
+    """, (user_id, month_start_iso, next_month_iso))
     cat_rows = cur.fetchall()
     cat_expenses = [(r["cat"], float(r["total"] or 0)) for r in cat_rows]
 
-    # --- últimos 60 movimentos
+    # --- movimentos do mês selecionado (tabela)
     cur.execute("""
         SELECT t.data, a.nome AS conta, t.tipo, t.valor, t.descricao, t.categoria
         FROM transactions t
         JOIN accounts a ON a.id=t.account_id
         WHERE t.user_id=?
+          AND date(t.data) >= date(?)
+          AND date(t.data) <  date(?)
         ORDER BY date(t.data) DESC, t.id DESC
-        LIMIT 60
-    """, (user_id,))
+    """, (user_id, month_start_iso, next_month_iso))
     rows = cur.fetchall()
 
     conn.close()
@@ -987,7 +1013,8 @@ def _render_report_html(print_mode=False):
         cat_expenses=cat_expenses,
         rows=rows,
         periodo_label=periodo_label,
-        hoje=hoje.strftime("%d/%m/%Y"),
+        hoje=date.today().strftime("%d/%m/%Y"),
+        mes_selecionado=(mes_arg or date.today().strftime("%Y-%m")),
     )
     return html
 
@@ -1003,7 +1030,6 @@ def report():
 @app.route("/report/pdf")
 @require_login
 def report_pdf():
-    # para o PDF usamos a versão print_mode=True (sem botão, etc)
     html = _render_report_html(print_mode=True)
 
     # opções wkhtmltopdf
@@ -1017,31 +1043,38 @@ def report_pdf():
         "enable-local-file-access": None,
     }
 
+    # ===== Fallback para Render =====
+    # 1º tenta pdfkit + wkhtmltopdf. Se não houver binário, cai para xhtml2pdf.
     try:
         import pdfkit
-
-        # *********** MUITO IMPORTANTE NO WINDOWS ***********
-        # Muda este caminho se no teu PC estiver diferente.
-        WKHTML_PATH = r"C:\Program Files\wkhtmltopdf\bin\wkhtmltopdf.exe"
-
-        config = pdfkit.configuration(wkhtmltopdf=WKHTML_PATH)
-
+        WKHTML_PATH = os.getenv("WKHTMLTOPDF_PATH")  # em produção, define isto
+        config = pdfkit.configuration(wkhtmltopdf=WKHTML_PATH) if WKHTML_PATH else None
         pdf_bytes = pdfkit.from_string(html, False, options=options, configuration=config)
-
         filename = f"relatorio_{date.today().isoformat()}.pdf"
         return Response(
             pdf_bytes,
             mimetype="application/pdf",
-            headers={
-                "Content-Disposition": f"attachment; filename={filename}"
-            },
+            headers={"Content-Disposition": f"attachment; filename={filename}"},
         )
+    except Exception:
+        try:
+            # Fallback puro-Python (menos CSS, mas funciona no Render)
+            from xhtml2pdf import pisa
+            from io import BytesIO
+            buf = BytesIO()
+            pisa.CreatePDF(html, dest=buf)  # retorna sempre algo; verifica buf
+            pdf_bytes = buf.getvalue()
+            filename = f"relatorio_{date.today().isoformat()}.pdf"
+            return Response(
+                pdf_bytes,
+                mimetype="application/pdf",
+                headers={"Content-Disposition": f"attachment; filename={filename}"},
+            )
+        except Exception as e:
+            logging.exception("Erro ao gerar PDF (fallback)")
+            flash(f"Falha ao gerar PDF no servidor: {e}", "danger")
+            return redirect(url_for("report", mes=request.args.get("mes")))
 
-    except Exception as e:
-        # loga no terminal para debug
-        logging.exception("Erro ao gerar PDF")
-        flash(f"Falha ao gerar PDF ({e}). Verifica se wkhtmltopdf está instalado e caminho correto.", "danger")
-        return redirect(url_for("report"))
 
 # ---------------------- Gestão de Utilizadores ----------------------
 @app.route("/admin/users", methods=["GET", "POST"])
