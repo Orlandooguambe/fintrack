@@ -794,7 +794,7 @@ def pay_debt(debt_id):
 
     aberto = float(debt["valor_total"] - debt["valor_pago"])
 
-    # Buscar contas para escolher de onde sai o dinheiro
+    # Contas para escolher de onde sai o dinheiro
     contas_rows = user_accounts(user_id)
     contas = [dict(c) if not isinstance(c, dict) else c for c in contas_rows]
 
@@ -809,61 +809,44 @@ def pay_debt(debt_id):
             if valor > aberto:
                 raise ValueError("Não podes pagar mais do que o valor em aberto.")
 
-            # 1. Registar saída na tabela transactions
+            # 1) Lançar saída
             cur.execute("""
                 INSERT INTO transactions (user_id, account_id, data, tipo, valor, descricao, categoria)
                 VALUES (?,?,?,?,?,?,?)
             """, (
-                user_id,
-                account_id,
-                data_str,
-                "expense",
-                valor,
-                f"Pagamento dívida: {debt['nome']}",
-                "divida"
+                user_id, account_id, data_str, "expense", valor,
+                f"Pagamento dívida: {debt['nome']}", "divida"
             ))
 
-            # 2. Atualizar valor_pago na dívida
+            # 2) Atualizar a dívida
             cur.execute("""
-                UPDATE debts
-                SET valor_pago = valor_pago + ?
-                WHERE id=? AND user_id=?
+                UPDATE debts SET valor_pago = valor_pago + ? WHERE id=? AND user_id=?
             """, (valor, debt_id, user_id))
 
-            # 3. Ver se ficou 100% paga -> status = 'paga'
-            cur.execute("""
-                SELECT valor_total, valor_pago
-                FROM debts
-                WHERE id=? AND user_id=?
-            """, (debt_id, user_id))
+            # 3) Fechamento automático se liquidada
+            cur.execute("SELECT valor_total, valor_pago FROM debts WHERE id=? AND user_id=?",
+                        (debt_id, user_id))
             check = cur.fetchone()
             if check and (check["valor_total"] - check["valor_pago"]) <= 0.005:
-                cur.execute("""
-                    UPDATE debts
-                    SET status='paga'
-                    WHERE id=? AND user_id=?
-                """, (debt_id, user_id))
+                cur.execute("UPDATE debts SET status='paga' WHERE id=? AND user_id=?",
+                            (debt_id, user_id))
 
-            # 4. Recalcular saldos das contas
             conn.commit()
             recalc_balances(user_id)
-
             flash("Pagamento registado com sucesso ✅", "success")
+
         except Exception as e:
             conn.rollback()
             flash(f"Erro ao pagar dívida: {e}", "danger")
-        
-        conn.close()
-    return redirect(url_for("debts", ok="debt_pay"))
+        finally:
+            conn.close()
+
+        # >>> redireciona APENAS depois do POST (mostra notificação na lista)
+        return redirect(url_for("debts", ok="debt_pay"))
 
     # GET → mostrar formulário
     conn.close()
-    return render_template(
-        "debt_pay.html",
-        debt=debt,
-        aberto=aberto,
-        contas=contas,
-    )
+    return render_template("debt_pay.html", debt=debt, aberto=aberto, contas=contas)
 
 
 # ---------------------- Relatório (helpers) ----------------------
