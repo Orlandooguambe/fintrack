@@ -7,121 +7,56 @@ from werkzeug.security import generate_password_hash, check_password_hash
 import pdfkit
 import logging
 
+
 APP_SECRET = os.getenv("APP_SECRET", "super-secret")
-DB_PATH = os.path.join("db", "gerir_contas.db")
+
+# Podes apontar isto por ENV:
+#   DB_PATH=/var/fintrack/gerir_contas.db   (no Render com Persistent Disk)
+DB_PATH = os.getenv("DB_PATH", os.path.join("db", "gerir_contas.db"))
 
 app = Flask(__name__)
 app.secret_key = APP_SECRET
 
-# ---------------------- Helpers DB ----------------------
 
+# ---------------------- Helpers DB (sem criação/seed) ----------------------
 def get_conn():
-    os.makedirs("db", exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+    """Abre ligação à BD existente sem criar/semear."""
+    base_dir = os.path.dirname(DB_PATH) or "."
+    os.makedirs(base_dir, exist_ok=True)  # só garante a pasta
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
 
 
-def init_db():
-    conn = get_conn()
-    cur = conn.cursor()
+REQUIRED_TABLES = ("users", "accounts", "transactions", "debts")
 
-    # users
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            nome TEXT NOT NULL,
-            email TEXT UNIQUE NOT NULL,
-            senha TEXT NOT NULL,
-            role TEXT DEFAULT 'user',
-            status TEXT DEFAULT 'ativo'
-        );
-        """
-    )
-
-    # accounts (duas contas apenas: Poupança/BCI e Despesas/BIM)
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS accounts (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            nome TEXT NOT NULL,
-            banco TEXT,
-            tipo TEXT CHECK(tipo IN ('poupanca','despesas')) NOT NULL,
-            saldo REAL DEFAULT 0,
-            UNIQUE(user_id, tipo),
-            FOREIGN KEY(user_id) REFERENCES users(id)
-        );
-        """
-    )
-
-    # transactions (regista tudo: entradas/saídas e transf.)
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS transactions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            account_id INTEGER NOT NULL,
-            data TEXT NOT NULL,
-            tipo TEXT CHECK(tipo IN ('income','expense')) NOT NULL,
-            valor REAL NOT NULL,
-            descricao TEXT,
-            categoria TEXT,
-            pair_id INTEGER, -- para ligar lançamentos de transferências (saida+entrada)
-            FOREIGN KEY(user_id) REFERENCES users(id),
-            FOREIGN KEY(account_id) REFERENCES accounts(id)
-        );
-        """
-    )
-
-    # debts (controlo de dívidas)
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS debts (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            nome TEXT NOT NULL,
-            valor_total REAL NOT NULL,
-            valor_pago REAL DEFAULT 0,
-            due_date TEXT,
-            status TEXT DEFAULT 'pendente',
-            notas TEXT,
-            FOREIGN KEY(user_id) REFERENCES users(id)
-        );
-        """
-    )
-
-    conn.commit()
-
-    # seed user admin
-    cur.execute("SELECT id FROM users WHERE email=?", ("admin@demo.mz",))
-    row = cur.fetchone()
-    if not row:
+def _require_schema():
+    """Confirma que a BD já tem as tabelas necessárias."""
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        qmarks = ",".join("?" for _ in REQUIRED_TABLES)
         cur.execute(
-            "INSERT INTO users (nome, email, senha, role, status) VALUES (?,?,?,?,?)",
-            ("Admin", "admin@demo.mz", generate_password_hash("1234"), "admin", "ativo"),
+            f"SELECT name FROM sqlite_master WHERE type='table' AND name IN ({qmarks})",
+            REQUIRED_TABLES
         )
-        conn.commit()
-        user_id = cur.lastrowid
-    else:
-        user_id = row["id"]
-
-    # seed 2 contas fixas
-    for nome, banco, tipo in [
-        ("Poupança", "BCI", "poupanca"),
-        ("Despesas", "BIM", "despesas"),
-    ]:
-        try:
-            cur.execute(
-                "INSERT INTO accounts (user_id, nome, banco, tipo, saldo) VALUES (?,?,?,?,0)",
-                (user_id, nome, banco, tipo),
+        found = {r["name"] for r in cur.fetchall()}
+        conn.close()
+        missing = [t for t in REQUIRED_TABLES if t not in found]
+        if missing:
+            raise RuntimeError(
+                f"Base de dados em '{DB_PATH}' não tem as tabelas: {', '.join(missing)}."
             )
-            conn.commit()
-        except sqlite3.IntegrityError:
-            pass
+    except sqlite3.OperationalError as e:
+        raise RuntimeError(f"Não foi possível abrir a BD em '{DB_PATH}': {e}")
 
-    conn.close()
+
+@app.before_request
+def _check_db_once():
+    """Verifica o esquema apenas no 1.º request (evita custo a cada chamada)."""
+    if not app.config.get("_DB_CHECKED", False):
+        _require_schema()
+        app.config["_DB_CHECKED"] = True
 
 
 # ---------------------- Auth ----------------------
@@ -1098,11 +1033,9 @@ def inject_utils():
     }
 
 if __name__ == "__main__":
-    # Inicializa a BD sem usar before_first_request (removido no Flask 3.x)
-    with app.app_context():
-        init_db()
+    # Não cria nem semeia BD. Apenas valida a existência do esquema.
+    _require_schema()
     app.run(debug=True)
-
 
 
 
